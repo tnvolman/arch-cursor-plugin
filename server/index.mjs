@@ -17,6 +17,9 @@ const REVIEW_PATH = "/v1/review";
 const MAX_TEXT = 50000;
 const SERVER_INFO = { name: "arch", version: "1.1.1" };
 const PROTOCOL_VERSION = "2024-11-05";
+const MAX_IDEMPOTENCY_KEY = 255;
+const IDEMPOTENCY_KEY_PATTERN = /^[A-Za-z0-9._:~-]+$/;
+const MAX_LOGGED_BODY = 300;
 
 const TOOL = {
   name: "arch_review",
@@ -41,7 +44,7 @@ const TOOL = {
       idempotency_key: {
         type: "string",
         description:
-          "Optional idempotency key. When set, also sent as Idempotency-Key header.",
+          "Optional idempotency key, 1 to 255 characters from A-Z a-z 0-9 . _ : ~ -. Anything else is rejected. When set, also sent as Idempotency-Key header.",
       },
     },
     required: ["text"],
@@ -103,6 +106,67 @@ function isSafeHeaderValue(value) {
   return true;
 }
 
+/**
+ * Strip secrets and control characters from upstream text before it is logged.
+ * Called only from logUpstreamProblem (non-2xx and non-JSON 2xx). Successful
+ * JSON 2xx review responses are returned as-is and do not go through this
+ * function.
+ */
+function redactForLog(text, apiKey) {
+  let out = String(text);
+  if (apiKey) out = out.split(apiKey).join("[redacted]");
+  out = out
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [redacted]")
+    .replace(/\bBasic\s+[A-Za-z0-9+/]+=*/gi, "Basic [redacted]")
+    .replace(/\b(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]+/g, "[redacted]")
+    .replace(/\bAKIA[0-9A-Z]{16}\b/g, "[redacted]")
+    .replace(/\bwhsec_[A-Za-z0-9+/=_-]+/g, "[redacted]")
+    .replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^/\s:@]+:[^/\s@]+@/g, "$1[redacted]@")
+    .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, "[redacted]")
+    .replace(/x-api-key["']?\s*[:=]\s*["']?[^\s"',}]+/gi, "x-api-key: [redacted]")
+    .replace(/[A-Za-z0-9_-]{24,}/g, "[redacted]")
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u001f\u007f]+/g, " ");
+  return out.slice(0, MAX_LOGGED_BODY);
+}
+
+function logUpstreamProblem(kind, res, raw, apiKey) {
+  const contentType = res.headers && res.headers.get("content-type");
+  log.write(
+    "arch-mcp: " +
+      kind +
+      " status=" +
+      res.status +
+      " content_type=" +
+      JSON.stringify(redactForLog(contentType || "", apiKey)) +
+      " body_bytes=" +
+      Buffer.byteLength(raw, "utf8") +
+      " body_excerpt=" +
+      JSON.stringify(redactForLog(raw, apiKey)) +
+      "\n"
+  );
+}
+
+function validateIdempotencyKey(value) {
+  if (typeof value !== "string") {
+    return "Invalid ReviewRequest: idempotency_key must be a string.";
+  }
+  if (value.length === 0) {
+    return "Invalid ReviewRequest: idempotency_key must not be empty.";
+  }
+  if (value.length > MAX_IDEMPOTENCY_KEY) {
+    return (
+      "Invalid ReviewRequest: idempotency_key must be at most " +
+      MAX_IDEMPOTENCY_KEY +
+      " characters."
+    );
+  }
+  if (!IDEMPOTENCY_KEY_PATTERN.test(value)) {
+    return "Invalid ReviewRequest: idempotency_key may only contain letters, digits, and . _ : ~ - (no spaces or other characters).";
+  }
+  return null;
+}
+
 async function callArchReview(args) {
   const rawKey = process.env.ARCH_API_KEY;
   const apiKey = typeof rawKey === "string" ? rawKey.trim() : "";
@@ -145,11 +209,8 @@ async function callArchReview(args) {
     body.payment_method_id = args.payment_method_id;
   }
   if (args.idempotency_key !== undefined) {
-    if (typeof args.idempotency_key !== "string") {
-      return toolErrorContent(
-        "Invalid ReviewRequest: idempotency_key must be a string."
-      );
-    }
+    const idempotencyProblem = validateIdempotencyKey(args.idempotency_key);
+    if (idempotencyProblem) return toolErrorContent(idempotencyProblem);
     body.idempotency_key = args.idempotency_key;
   }
 
@@ -158,7 +219,7 @@ async function callArchReview(args) {
     Accept: "application/json",
     "X-API-Key": apiKey,
   };
-  if (body.idempotency_key) {
+  if (body.idempotency_key !== undefined) {
     headers["Idempotency-Key"] = body.idempotency_key;
   }
 
@@ -186,13 +247,12 @@ async function callArchReview(args) {
       503: "upstream unavailable",
     };
     const hint = hints[res.status] ? " (" + hints[res.status] + ")" : "";
+    logUpstreamProblem("upstream_error", res, raw, apiKey);
     return toolErrorContent(
       "Arch /v1/review returned HTTP " +
         res.status +
         hint +
-        ". Body: " +
-        raw.slice(0, 2000) +
-        ". No ReviewResult invented."
+        ". The response details were not shown. No ReviewResult invented."
     );
   }
 
@@ -200,9 +260,11 @@ async function callArchReview(args) {
   try {
     parsed = JSON.parse(raw);
   } catch {
+    logUpstreamProblem("non_json_2xx", res, raw, apiKey);
     return toolErrorContent(
-      "Arch returned non-JSON 2xx body. No ReviewResult invented. Body: " +
-        raw.slice(0, 500)
+      "Arch returned a non-JSON response (HTTP " +
+        res.status +
+        "). The response details were not shown. No ReviewResult invented."
     );
   }
 

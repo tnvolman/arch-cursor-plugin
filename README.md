@@ -84,6 +84,9 @@ A failed review is not retried, and a long text is not split into extra paid cal
   - **429** rate limit (60 requests per minute)
   - **503** upstream unavailable
 - the network fails, or a 2xx body is not JSON
+- `idempotency_key` is not valid (see the table below)
+
+Error responses are reduced to the HTTP status and a short hint. Successful review responses are returned as-is. On error and non-JSON 2xx paths, a redacted, truncated excerpt (API keys, bearer tokens, `sk_` keys, emails, URL credentials, HTTP Basic auth, AKIA keys, `whsec_` secrets, and long token-like strings removed) goes to the server's stderr log for debugging.
 
 On an error, do not publish the content and do not invent `passed`, `review`, or `suggestions`.
 
@@ -98,7 +101,7 @@ Request:
 | `text` | yes | string, at most 50000 characters |
 | `max_tokens` | no | number |
 | `payment_method_id` | no | legacy |
-| `idempotency_key` | no | also sent as the `Idempotency-Key` header |
+| `idempotency_key` | no | 1 to 255 characters from `A-Z a-z 0-9 . _ : ~ -`; anything else (empty, spaces, control or non-ASCII characters, too long, not a string) is rejected before any request. Also sent as the `Idempotency-Key` header |
 
 Success body fields: `review`, `passed`, `suggestions`, `charge_id`, `billing_status`, `meta`.
 

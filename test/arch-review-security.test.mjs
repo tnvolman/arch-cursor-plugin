@@ -347,12 +347,12 @@ test("a direct 200 from the pinned URL still returns that JSON", async () => {
   }
 });
 
-test("an illegal idempotency header returns the fixed network error and does not echo the key", async () => {
+async function runReview(args, handler) {
   const hits = [];
-  const origin = await listen((req, res) => {
-    hits.push(req.url);
-    res.writeHead(200, { "content-type": "application/json" });
-    res.end("{}");
+  const origin = await listen(async (req, res) => {
+    const body = await readBody(req);
+    hits.push({ headers: req.headers, body: body.toString("utf8") });
+    handler(req, res);
   });
   const capture = path.join(mkdtempSync(path.join(tmpdir(), "arch-sec-")), "capture.jsonl");
   const child = spawnServer({
@@ -361,21 +361,108 @@ test("an illegal idempotency header returns the fixed network error and does not
     upstream: "http://127.0.0.1:" + origin.port + "/v1/review",
   });
   try {
-    const { lines, stderr } = await rpc(
-      child,
-      [...initMessages, review(2, { text: "idem", idempotency_key: "idem\r\nX-Injected: pwn" })],
-      [1, 2]
-    );
-    const reviewResult = lines.find((line) => line.id === 2);
-    const text = toolText(reviewResult);
-    assert.equal(reviewResult.result.isError, true);
-    assert.equal(text, NETWORK_ERROR);
-    assert.equal(text.includes("Headers.append"), false);
-    assert.equal(hits.length, 0);
-    assertNoSentinel(text);
-    assertNoSentinel(stderr);
+    const { lines, stderr } = await rpc(child, [...initMessages, review(2, args)], [1, 2]);
+    const result = lines.find((line) => line.id === 2);
+    return { hits, result, text: toolText(result), stderr };
   } finally {
     child.kill();
     origin.server.close();
   }
+}
+
+const okHandler = (req, res) => {
+  res.writeHead(200, { "content-type": "application/json" });
+  res.end("{}");
+};
+
+const BAD_IDEMPOTENCY_KEYS = [
+  ["header injection", "idem\r\nX-Injected: pwn"],
+  ["empty", ""],
+  ["space", "has space"],
+  ["non-ascii", "caf\u00e9-key"],
+  ["slash", "a/b"],
+  ["too long", "k".repeat(256)],
+  ["not a string", 12345],
+];
+
+for (const [label, value] of BAD_IDEMPOTENCY_KEYS) {
+  test("a bad idempotency_key (" + label + ") is rejected before any request and is not echoed", async () => {
+    const { hits, result, text, stderr } = await runReview(
+      { text: "idem", idempotency_key: value },
+      okHandler
+    );
+    assert.equal(result.result.isError, true);
+    assert.match(text, /^Invalid ReviewRequest: idempotency_key /);
+    assert.equal(hits.length, 0);
+    assert.equal(text.includes("X-Injected"), false);
+    assert.equal(text.includes("pwn"), false);
+    assertNoSentinel(text);
+    assertNoSentinel(stderr);
+  });
+}
+
+test("a valid idempotency_key is sent in the body and the Idempotency-Key header", async () => {
+  for (const key of ["a", "order_2026-12-05:abc.DEF~1", "k".repeat(255)]) {
+    const { hits, result } = await runReview({ text: "idem", idempotency_key: key }, okHandler);
+    assert.equal(result.result.isError, undefined);
+    assert.equal(hits.length, 1);
+    assert.equal(hits[0].headers["idempotency-key"], key);
+    assert.equal(JSON.parse(hits[0].body).idempotency_key, key);
+  }
+});
+
+test("no idempotency_key sends no Idempotency-Key header", async () => {
+  const { hits } = await runReview({ text: "idem" }, okHandler);
+  assert.equal(hits.length, 1);
+  assert.equal("idempotency-key" in hits[0].headers, false);
+});
+
+const LEAKY_BODY =
+  "internal trace at /srv/arch/app.py line 88 stripe sk_live_ABCDEF1234567890 " +
+  "customer cus_0123456789abcdefghijklmnop echoed key " + SYNTH +
+  " Authorization: Bearer abc.def.ghi";
+
+test("an upstream error body is never shown to the user and is logged redacted", async () => {
+  const { result, text, stderr } = await runReview({ text: "boom" }, (req, res) => {
+    res.writeHead(402, { "content-type": "application/json" });
+    res.end(LEAKY_BODY);
+  });
+  assert.equal(result.result.isError, true);
+  assert.match(text, /^Arch \/v1\/review returned HTTP 402 \(no payment method or payment declined\)\./);
+  assert.match(text, /No ReviewResult invented\.$/);
+  for (const secret of ["sk_live", "cus_0123", "app.py", "Bearer", "internal trace", "abc.def.ghi"]) {
+    assert.equal(text.includes(secret), false, secret);
+  }
+  assertNoSentinel(text);
+  assert.match(stderr, /arch-mcp: upstream_error status=402 /);
+  assert.match(stderr, /body_bytes=\d+/);
+  for (const secret of ["sk_live_ABCDEF", "cus_0123456789abcdef", "abc.def.ghi"]) {
+    assert.equal(stderr.includes(secret), false, secret);
+  }
+  assertNoSentinel(stderr);
+});
+
+test("an unmapped upstream status still hides the body", async () => {
+  const { text, stderr } = await runReview({ text: "boom" }, (req, res) => {
+    res.writeHead(500, { "content-type": "text/plain" });
+    res.end(LEAKY_BODY);
+  });
+  assert.match(text, /^Arch \/v1\/review returned HTTP 500\. The response details were not shown\./);
+  assert.equal(text.includes("internal trace"), false);
+  assertNoSentinel(stderr);
+  assert.match(stderr, /upstream_error status=500 /);
+});
+
+test("a non-JSON 2xx body is hidden from the user and logged redacted", async () => {
+  const { result, text, stderr } = await runReview({ text: "boom" }, (req, res) => {
+    res.writeHead(200, { "content-type": "text/html" });
+    res.end("<html>" + LEAKY_BODY + "</html>");
+  });
+  assert.equal(result.result.isError, true);
+  assert.match(text, /^Arch returned a non-JSON response \(HTTP 200\)\. The response details were not shown\./);
+  assert.equal(text.includes("<html>"), false);
+  assert.equal(text.includes("internal trace"), false);
+  assertNoSentinel(stderr);
+  assert.equal(stderr.includes("sk_live_ABCDEF"), false);
+  assert.match(stderr, /non_json_2xx status=200 /);
 });

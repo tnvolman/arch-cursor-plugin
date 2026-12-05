@@ -418,7 +418,7 @@ test("no idempotency_key sends no Idempotency-Key header", async () => {
 });
 
 const LEAKY_BODY =
-  "internal trace at /srv/arch/app.py line 88 stripe sk_live_ABCDEF1234567890 " +
+  "internal trace at /srv/arch/app.py line 88 stripe sk_live_FAKE0 " +
   "customer cus_0123456789abcdefghijklmnop echoed key " + SYNTH +
   " Authorization: Bearer abc.def.ghi";
 
@@ -436,7 +436,7 @@ test("an upstream error body is never shown to the user and is logged redacted",
   assertNoSentinel(text);
   assert.match(stderr, /arch-mcp: upstream_error status=402 /);
   assert.match(stderr, /body_bytes=\d+/);
-  for (const secret of ["sk_live_ABCDEF", "cus_0123456789abcdef", "abc.def.ghi"]) {
+  for (const secret of ["sk_live_FAKE0", "cus_0123456789abcdef", "abc.def.ghi"]) {
     assert.equal(stderr.includes(secret), false, secret);
   }
   assertNoSentinel(stderr);
@@ -463,6 +463,26 @@ test("a non-JSON 2xx body is hidden from the user and logged redacted", async ()
   assert.equal(text.includes("<html>"), false);
   assert.equal(text.includes("internal trace"), false);
   assertNoSentinel(stderr);
-  assert.equal(stderr.includes("sk_live_ABCDEF"), false);
+  assert.equal(stderr.includes("sk_live_FAKE0"), false);
   assert.match(stderr, /non_json_2xx status=200 /);
 });
+
+const REDACTION_CASES = [
+  ["email", "contact dev@example.com please", "dev@example.com"],
+  ["URL credentials", "db at https://demo:p4ss@example.com/x", "demo:p4ss"],
+  ["HTTP Basic auth", "Authorization: Basic Zm9vYmE=", "Zm9vYmE="],
+  ["AKIA key", "aws AKIAFAKE000000000001 done", "AKIAFAKE000000000001"],
+  ["whsec secret", "hook whsec_x done", "whsec_x"],
+];
+
+for (const [label, body, secret] of REDACTION_CASES) {
+  test("stderr redaction strips " + label + " and the user does not see it", async () => {
+    const { text, stderr } = await runReview({ text: "boom" }, (req, res) => {
+      res.writeHead(402, { "content-type": "text/plain" });
+      res.end(body);
+    });
+    assert.equal(text.includes(secret), false, secret);
+    assert.equal(stderr.includes(secret), false, secret);
+    assert.match(stderr, /upstream_error status=402 /);
+  });
+}

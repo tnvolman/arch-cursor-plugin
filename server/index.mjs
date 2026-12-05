@@ -108,14 +108,21 @@ function isSafeHeaderValue(value) {
 
 /**
  * Strip secrets and control characters from upstream text before it is logged.
- * Upstream bodies are never returned to the user; this is for local logs only.
+ * Called only from logUpstreamProblem (non-2xx and non-JSON 2xx). Successful
+ * JSON 2xx review responses are returned as-is and do not go through this
+ * function.
  */
 function redactForLog(text, apiKey) {
   let out = String(text);
   if (apiKey) out = out.split(apiKey).join("[redacted]");
   out = out
     .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [redacted]")
+    .replace(/\bBasic\s+[A-Za-z0-9+/]+=*/gi, "Basic [redacted]")
     .replace(/\b(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]+/g, "[redacted]")
+    .replace(/\bAKIA[0-9A-Z]{16}\b/g, "[redacted]")
+    .replace(/\bwhsec_[A-Za-z0-9+/=_-]+/g, "[redacted]")
+    .replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^/\s:@]+:[^/\s@]+@/g, "$1[redacted]@")
+    .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, "[redacted]")
     .replace(/x-api-key["']?\s*[:=]\s*["']?[^\s"',}]+/gi, "x-api-key: [redacted]")
     .replace(/[A-Za-z0-9_-]{24,}/g, "[redacted]")
     // eslint-disable-next-line no-control-regex

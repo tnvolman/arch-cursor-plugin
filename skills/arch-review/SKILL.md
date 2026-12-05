@@ -21,7 +21,7 @@ Each paid review is $2.00. Volume pricing for businesses is by agreement: api@tn
 - `text` (required, at most 50000 characters)
 - `max_tokens` (optional)
 - `payment_method_id` (optional)
-- `idempotency_key` (optional; also sent as the `Idempotency-Key` header)
+- `idempotency_key` (optional; 1 to 255 characters from `A-Za-z0-9._:~-`; also sent as the `Idempotency-Key` header)
 
 On success, report only the returned fields: `review`, `passed`, `suggestions`, `charge_id`, `billing_status`, and `meta`. Do not rewrite them into a different verdict.
 

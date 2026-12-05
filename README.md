@@ -86,7 +86,7 @@ A failed review is not retried, and a long text is not split into extra paid cal
 - the network fails, or a 2xx body is not JSON
 - `idempotency_key` is not valid (see the table below)
 
-Error messages show the HTTP status and a short hint only. The upstream response body is never shown to the user; a redacted, truncated excerpt (API keys, bearer tokens, `sk_` keys and long token-like strings removed) goes to the server's stderr log for debugging.
+Error responses are reduced to the HTTP status and a short hint. Successful review responses are returned as-is. On error and non-JSON 2xx paths, a redacted, truncated excerpt (API keys, bearer tokens, `sk_` keys, emails, URL credentials, HTTP Basic auth, AKIA keys, `whsec_` secrets, and long token-like strings removed) goes to the server's stderr log for debugging.
 
 On an error, do not publish the content and do not invent `passed`, `review`, or `suggestions`.
 
